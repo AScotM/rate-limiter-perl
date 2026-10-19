@@ -1,286 +1,207 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+
 package RateLimiter;
 use strict;
 use warnings;
-use Time::HiRes qw(time sleep);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use Scalar::Util qw(looks_like_number blessed);
+use POSIX qw(isfinite);
 use Carp qw(croak);
 
+sub _now { clock_gettime(CLOCK_MONOTONIC) }
+
+sub _number {
+    my ($value, $name, $allow_zero) = @_;
+    croak "$name must be defined" unless defined $value;
+    croak "$name must be numeric" if ref($value) || !looks_like_number($value);
+    my $n = 0 + $value;
+    croak "$name must be finite" unless isfinite($n);
+    croak "$name must be nonnegative" if $allow_zero && $n < 0;
+    croak "$name must be positive" if !$allow_zero && $n <= 0;
+    return $n;
+}
+
 sub new {
-    my ($class, $rate_per_second, $capacity) = @_;
-
-    _validate_constructor_args($rate_per_second, $capacity);
-
-    my $now = time();
-
-    my $self = {
-        rate             => 0 + $rate_per_second,
-        capacity         => 0 + $capacity,
-        tokens           => 0 + $capacity,
-        last_refill      => $now,
-        total_checks     => 0,
-        total_denied     => 0,
-        total_grants     => 0,
+    my ($class, $rate, $capacity, %options) = @_;
+    $rate = _number($rate, 'Rate', 0);
+    $capacity = _number($capacity, 'Capacity', 0);
+    my $now = _now();
+    my $self = bless {
+        rate => $rate,
+        capacity => $capacity,
+        tokens => $capacity,
+        last_refill => $now,
+        created_at => $now,
+        total_checks => 0,
+        total_grants => 0,
+        total_denied => 0,
         total_wait_loops => 0,
-        created_at       => $now,
-    };
-
-    bless $self, $class;
+        total_wait_successes => 0,
+        total_timeouts => 0,
+        total_cancellations => 0,
+        total_tokens_granted => 0,
+        total_wait_seconds => 0,
+    }, $class;
     return $self;
-}
-
-sub _validate_constructor_args {
-    my ($rate_per_second, $capacity) = @_;
-
-    croak "Rate must be defined\n" unless defined $rate_per_second;
-    croak "Capacity must be defined\n" unless defined $capacity;
-    croak "Rate must be numeric\n" unless looks_like_number($rate_per_second);
-    croak "Capacity must be numeric\n" unless looks_like_number($capacity);
-
-    $rate_per_second += 0;
-    $capacity += 0;
-
-    croak "Rate must be positive\n" unless $rate_per_second > 0;
-    croak "Capacity must be positive\n" unless $capacity > 0;
-}
-
-sub _validate_count {
-    my ($count) = @_;
-
-    croak "Count must be defined\n" unless defined $count;
-    croak "Count must be numeric\n" unless looks_like_number($count);
-
-    $count += 0;
-
-    croak "Count must be positive\n" unless $count > 0;
-
-    return $count;
-}
-
-sub _validate_max_wait {
-    my ($max_wait_seconds) = @_;
-
-    return undef unless defined $max_wait_seconds;
-
-    croak "Max wait time must be numeric\n" unless looks_like_number($max_wait_seconds);
-    $max_wait_seconds += 0;
-    croak "Max wait time cannot be negative\n" if $max_wait_seconds < 0;
-
-    return $max_wait_seconds;
 }
 
 sub _validate_object {
     my ($self) = @_;
-
-    croak "RateLimiter object is required\n" unless defined $self;
-    croak "Invalid RateLimiter object\n"
-        unless ref($self) && blessed($self) && $self->isa(__PACKAGE__);
-
-    for my $required_key (
-        qw(
-        rate
-        capacity
-        tokens
-        last_refill
-        total_checks
-        total_denied
-        total_grants
-        total_wait_loops
-        created_at
-        )
-      )
-    {
-        croak "Corrupted limiter state: missing '$required_key'\n"
-            unless exists $self->{$required_key};
-    }
-
-    croak "Corrupted limiter state: rate must be numeric\n"
-        unless looks_like_number($self->{rate});
-    croak "Corrupted limiter state: capacity must be numeric\n"
-        unless looks_like_number($self->{capacity});
-    croak "Corrupted limiter state: tokens must be numeric\n"
-        unless looks_like_number($self->{tokens});
-    croak "Corrupted limiter state: last_refill must be numeric\n"
-        unless looks_like_number($self->{last_refill});
-    croak "Corrupted limiter state: created_at must be numeric\n"
-        unless looks_like_number($self->{created_at});
-
-    croak "Corrupted limiter state: rate must be positive\n"
-        unless $self->{rate} > 0;
-    croak "Corrupted limiter state: capacity must be positive\n"
-        unless $self->{capacity} > 0;
+    croak 'Invalid RateLimiter object' unless blessed($self) && $self->isa(__PACKAGE__);
+    return 1;
 }
 
-sub _clamp_tokens {
-    my ($self) = @_;
-
-    if ($self->{tokens} < 0) {
-        $self->{tokens} = 0;
-    }
-
-    if ($self->{tokens} > $self->{capacity}) {
-        $self->{tokens} = $self->{capacity};
-    }
+sub _validate_count {
+    my ($self, $count) = @_;
+    _validate_object($self);
+    $count = _number($count, 'Count', 0);
+    croak "Count ($count) exceeds bucket capacity ($self->{capacity})" if $count > $self->{capacity};
+    return $count;
 }
 
 sub _refill {
     my ($self) = @_;
-
-    $self->_validate_object();
-
-    my $now = time();
-
-    if ($now < $self->{last_refill}) {
-        $self->{last_refill} = $now;
-        return;
-    }
-
-    my $time_passed = $now - $self->{last_refill};
-
-    return if $time_passed <= 0;
-
-    my $tokens_to_add = $time_passed * $self->{rate};
-    $self->{tokens} += $tokens_to_add;
+    my $now = _now();
+    my $elapsed = $now - $self->{last_refill};
+    return if $elapsed <= 0;
     $self->{last_refill} = $now;
-
-    $self->_clamp_tokens();
+    if ($elapsed >= $self->{capacity} / $self->{rate}) {
+        $self->{tokens} = $self->{capacity};
+    } else {
+        my $addition = $elapsed * $self->{rate};
+        $self->{tokens} += $addition;
+        $self->{tokens} = $self->{capacity} if $self->{tokens} > $self->{capacity};
+    }
 }
 
 sub _try_consume {
     my ($self, $count) = @_;
-
-    $self->_validate_object();
-    $count = _validate_count($count);
-
+    $count = $self->_validate_count($count);
     $self->_refill();
     $self->{total_checks}++;
-
     if ($self->{tokens} >= $count) {
         $self->{tokens} -= $count;
-        $self->_clamp_tokens();
         $self->{total_grants}++;
+        $self->{total_tokens_granted} += $count;
         return 1;
     }
-
     $self->{total_denied}++;
     return 0;
 }
 
 sub consume {
     my ($self, $count) = @_;
-    return $self->_try_consume($count);
+    return $self->_try_consume(defined($count) ? $count : 1);
 }
-
-sub allow_request {
-    my ($self) = @_;
-    return $self->_try_consume(1);
-}
-
-sub allow_requests {
-    my ($self, $count) = @_;
-    return $self->_try_consume($count);
-}
-
-sub wait_for_tokens {
-    my ($self, $count, $max_wait_seconds) = @_;
-
-    $self->_validate_object();
-    $count = _validate_count($count);
-    $max_wait_seconds = _validate_max_wait($max_wait_seconds);
-
-    my $start = time();
-
-    while (1) {
-        return 1 if $self->_try_consume($count);
-
-        $self->{total_wait_loops}++;
-
-        my $wait_time = $self->get_wait_time($count);
-        $wait_time = 0 if $wait_time < 0;
-        $wait_time = 0.001 if $wait_time == 0;
-
-        if (defined $max_wait_seconds) {
-            my $elapsed = time() - $start;
-            return 0 if $elapsed >= $max_wait_seconds;
-
-            my $remaining = $max_wait_seconds - $elapsed;
-            $wait_time = $remaining if $wait_time > $remaining;
-            return 0 if $wait_time <= 0;
-        }
-
-        sleep($wait_time);
-    }
-}
-
-sub get_available_tokens {
-    my ($self) = @_;
-    $self->_validate_object();
-    $self->_refill();
-    return int($self->{tokens});
-}
+sub allow_request { $_[0]->_try_consume(1) }
+sub allow_requests { $_[0]->_try_consume($_[1]) }
 
 sub get_available_tokens_raw {
     my ($self) = @_;
-    $self->_validate_object();
+    _validate_object($self);
     $self->_refill();
     return $self->{tokens};
 }
-
-sub get_capacity {
-    my ($self) = @_;
-    $self->_validate_object();
-    return $self->{capacity};
-}
-
-sub get_rate {
-    my ($self) = @_;
-    $self->_validate_object();
-    return $self->{rate};
-}
+sub get_available_tokens { int($_[0]->get_available_tokens_raw()) }
+sub get_available_tokens_int { $_[0]->get_available_tokens() }
+sub get_available_percentage { $_[0]->get_available_tokens_raw() / $_[0]->get_capacity() }
+sub get_capacity { _validate_object($_[0]); $_[0]->{capacity} }
+sub get_rate { _validate_object($_[0]); $_[0]->{rate} }
+sub is_full { $_[0]->get_available_tokens_raw() >= $_[0]->get_capacity() - 1e-9 ? 1 : 0 }
 
 sub get_wait_time {
     my ($self, $count) = @_;
-
-    $self->_validate_object();
-    $count = 1 unless defined $count;
-    $count = _validate_count($count);
-
+    $count = $self->_validate_count(defined($count) ? $count : 1);
     $self->_refill();
-
     return 0 if $self->{tokens} >= $count;
-
     return ($count - $self->{tokens}) / $self->{rate};
 }
 
-sub get_statistics {
-    my ($self) = @_;
+sub wait_for_tokens {
+    my ($self, $count, $max_wait, $cancel) = @_;
+    $count = $self->_validate_count(defined($count) ? $count : 1);
+    $max_wait = _number($max_wait, 'Max wait', 1) if defined $max_wait;
+    croak 'Cancellation callback must be a code reference' if defined($cancel) && ref($cancel) ne 'CODE';
+    my $started = _now();
+    my $waited = 0;
+    my $deadline = defined($max_wait) ? $started + $max_wait : undef;
+    while (1) {
+        if ($cancel && $cancel->()) {
+            $self->{total_cancellations}++;
+            $self->{total_wait_seconds} += _now() - $started;
+            return 0;
+        }
+        if ($self->_try_consume($count)) {
+            my $elapsed = _now() - $started;
+            if ($waited) {
+                $self->{total_wait_successes}++;
+            }
+            $self->{total_wait_seconds} += $elapsed;
+            return 1;
+        }
+        my $now = _now();
+        if (defined($deadline) && $now >= $deadline) {
+            $self->{total_timeouts}++;
+            $self->{total_wait_seconds} += $now - $started;
+            return 0;
+        }
+        my $delay = $self->get_wait_time($count);
+        $delay = 0.0001 if $delay < 0.0001;
+        $delay = 0.05 if $cancel && $delay > 0.05;
+        if (defined $deadline) {
+            my $remaining = $deadline - $now;
+            $delay = $remaining if $delay > $remaining;
+        }
+        $self->{total_wait_loops}++;
+        $waited = 1;
+        sleep($delay) if $delay > 0;
+    }
+}
 
-    $self->_validate_object();
+sub wait_and_consume {
+    my ($self, $count) = @_;
+    return $self->wait_for_tokens(defined($count) ? $count : 1, undef);
+}
+
+sub reconfigure {
+    my ($self, %changes) = @_;
+    _validate_object($self);
     $self->_refill();
-
-    return {
-        rate                 => $self->{rate},
-        capacity             => $self->{capacity},
-        tokens               => $self->{tokens},
-        available_tokens_int => int($self->{tokens}),
-        total_checks         => $self->{total_checks},
-        total_grants         => $self->{total_grants},
-        total_denied         => $self->{total_denied},
-        total_wait_loops     => $self->{total_wait_loops},
-        created_at           => $self->{created_at},
-        uptime               => time() - $self->{created_at},
-    };
+    my $rate = exists($changes{rate}) ? _number($changes{rate}, 'Rate', 0) : $self->{rate};
+    my $capacity = exists($changes{capacity}) ? _number($changes{capacity}, 'Capacity', 0) : $self->{capacity};
+    croak 'Unknown configuration option' if grep { $_ ne 'rate' && $_ ne 'capacity' } keys %changes;
+    $self->{rate} = $rate;
+    $self->{capacity} = $capacity;
+    $self->{tokens} = $capacity if $self->{tokens} > $capacity;
+    $self->{last_refill} = _now();
+    return $self;
 }
 
 sub reset {
     my ($self) = @_;
-    $self->_validate_object();
+    _validate_object($self);
+    $self->{tokens} = $self->{capacity};
+    $self->{last_refill} = _now();
+    $self->{$_} = 0 for qw(total_checks total_grants total_denied total_wait_loops total_wait_successes total_timeouts total_cancellations total_tokens_granted total_wait_seconds);
+    return $self;
+}
 
-    $self->{tokens}           = $self->{capacity};
-    $self->{last_refill}      = time();
-    $self->{total_checks}     = 0;
-    $self->{total_denied}     = 0;
-    $self->{total_grants}     = 0;
-    $self->{total_wait_loops} = 0;
+sub get_statistics {
+    my ($self) = @_;
+    _validate_object($self);
+    $self->_refill();
+    return {
+        (map { $_ => $self->{$_} } qw(rate capacity tokens created_at total_checks total_grants total_denied total_wait_loops total_wait_successes total_timeouts total_cancellations total_tokens_granted total_wait_seconds)),
+        available_tokens_int => int($self->{tokens}),
+        uptime => _now() - $self->{created_at},
+    };
+}
+
+sub as_string {
+    my ($self) = @_;
+    return sprintf('RateLimiter(rate=%.3f, capacity=%.3f, tokens=%.3f)', $self->{rate}, $self->{capacity}, $self->get_available_tokens_raw());
 }
 
 1;
@@ -288,44 +209,92 @@ sub reset {
 package main;
 use strict;
 use warnings;
-use Time::HiRes qw(sleep);
+use Getopt::Long qw(GetOptions);
+use JSON::PP;
+use Test::More ();
 
-my $limiter = RateLimiter->new(5, 10);
+sub run_tests {
+    Test::More->import();
+    my $limiter = RateLimiter->new(10, 3);
+    ok($limiter->consume(3), 'initial burst');
+    ok(!$limiter->consume(1), 'empty bucket denies');
+    ok($limiter->get_wait_time(1) > 0, 'wait time positive');
+    ok(!$limiter->wait_for_tokens(3, 0), 'zero timeout');
+    ok(!$limiter->wait_for_tokens(1, 1, sub { 1 }), 'cancellation');
+    eval { $limiter->consume(4) };
+    like($@, qr/exceeds bucket capacity/, 'impossible count rejected');
+    eval { RateLimiter->new('NaN', 10) };
+    ok($@, 'NaN rejected');
+    eval { RateLimiter->new(1, 'Inf') };
+    ok($@, 'infinity rejected');
+    $limiter->reset();
+    is($limiter->get_available_tokens(), 3, 'reset restores capacity');
+    $limiter->reconfigure(rate => 20, capacity => 5);
+    is($limiter->get_capacity(), 5, 'capacity reconfigured');
+    is($limiter->get_rate(), 20, 'rate reconfigured');
+    ok($limiter->wait_for_tokens(3, 0.1), 'wait succeeds with tokens');
+    ok($limiter->get_statistics()->{total_grants} >= 1, 'grant tracked');
+    done_testing();
+}
 
-print "Available tokens: " . $limiter->get_available_tokens() . "\n";
+sub usage {
+    print <<'HELP';
+Usage: perl main.pl [options]
+  --rate NUMBER       Tokens replenished per second (default 5)
+  --capacity NUMBER   Bucket capacity (default 10)
+  --requests NUMBER   Number of demonstration requests (default 12)
+  --tokens NUMBER     Tokens per request (default 1)
+  --wait              Wait for tokens rather than reject
+  --timeout NUMBER    Maximum wait per request in seconds
+  --delay NUMBER      Delay between requests in seconds
+  --json              Output JSON summary
+  --test              Run built-in tests
+  --help              Show help
+HELP
+}
 
-for my $i (1 .. 12) {
-    if ($limiter->allow_request()) {
-        print "Request $i: Allowed\n";
+sub main {
+    my %opt = (rate => 5, capacity => 10, requests => 12, tokens => 1, delay => 0);
+    GetOptions(
+        'rate=f' => \$opt{rate},
+        'capacity=f' => \$opt{capacity},
+        'requests=i' => \$opt{requests},
+        'tokens=f' => \$opt{tokens},
+        'wait!' => \$opt{wait},
+        'timeout=f' => \$opt{timeout},
+        'delay=f' => \$opt{delay},
+        'json!' => \$opt{json},
+        'test!' => \$opt{test},
+        'help!' => \$opt{help},
+    ) or die "Invalid arguments\n";
+    if ($opt{help}) { usage(); return 0 }
+    if ($opt{test}) { run_tests(); return 0 }
+    die "Requests must be nonnegative\n" if $opt{requests} < 0;
+    RateLimiter::_number($opt{delay}, 'Delay', 1);
+    my $limiter = RateLimiter->new($opt{rate}, $opt{capacity});
+    my @results;
+    for my $i (1 .. $opt{requests}) {
+        my $allowed = $opt{wait}
+            ? $limiter->wait_for_tokens($opt{tokens}, $opt{timeout})
+            : $limiter->consume($opt{tokens});
+        my $entry = {
+            request => $i,
+            allowed => $allowed ? JSON::PP::true : JSON::PP::false,
+            available_tokens => $limiter->get_available_tokens_raw(),
+            wait_seconds => $allowed ? 0 : $limiter->get_wait_time($opt{tokens}),
+        };
+        push @results, $entry;
+        printf "Request %d: %s (available %.3f)\n", $i, $allowed ? 'Allowed' : 'Denied', $entry->{available_tokens} unless $opt{json};
+        Time::HiRes::sleep($opt{delay}) if $opt{delay} > 0 && $i < $opt{requests};
     }
-    else {
-        my $wait = $limiter->get_wait_time();
-        print "Request $i: Rate limited. Wait $wait seconds\n";
+    my $stats = $limiter->get_statistics();
+    if ($opt{json}) {
+        print JSON::PP->new->canonical->pretty->encode({ results => \@results, statistics => $stats });
+    } else {
+        print "\nStatistics:\n";
+        printf "  %-22s %s\n", $_, $stats->{$_} for sort keys %$stats;
     }
+    return 0;
 }
 
-print "Available tokens after loop: " . $limiter->get_available_tokens() . "\n";
-
-sleep(2);
-
-print "After 2 seconds sleep\n";
-print "Available tokens: " . $limiter->get_available_tokens() . "\n";
-
-if ($limiter->allow_requests(3)) {
-    print "Bulk request for 3 tokens: Allowed\n";
-}
-else {
-    my $wait = $limiter->get_wait_time(3);
-    print "Bulk request for 3 tokens: Rate limited. Wait $wait seconds\n";
-}
-
-my $stats = $limiter->get_statistics();
-print "Total checks: $stats->{total_checks}\n";
-print "Total grants: $stats->{total_grants}\n";
-print "Total denied: $stats->{total_denied}\n";
-print "Total wait loops: $stats->{total_wait_loops}\n";
-print "Raw tokens: $stats->{tokens}\n";
-print "Rounded tokens: $stats->{available_tokens_int}\n";
-
-$limiter->reset();
-print "After reset - Available tokens: " . $limiter->get_available_tokens() . "\n";
+exit(main()) unless caller;
