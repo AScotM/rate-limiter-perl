@@ -1,0 +1,27 @@
+use strict;
+use warnings;
+use FindBin qw($Bin);
+use lib "$Bin/../lib";
+use Test::More;
+use RateLimiter;
+
+my $limiter = RateLimiter->new(10, 3);
+ok($limiter->consume(3), 'initial burst');
+ok(!$limiter->consume(1), 'empty bucket denies');
+ok($limiter->get_wait_time(1) > 0, 'wait time positive');
+ok(!$limiter->wait_for_tokens(3, 0), 'zero timeout');
+ok(!$limiter->wait_for_tokens(1, 1, sub { 1 }), 'cancellation');
+eval { $limiter->consume(4) };
+like($@, qr/exceeds bucket capacity/, 'impossible count rejected');
+eval { RateLimiter->new('NaN', 10) };
+ok($@, 'NaN rejected');
+eval { RateLimiter->new(1, 'Inf') };
+ok($@, 'infinity rejected');
+$limiter->reset();
+is($limiter->get_available_tokens(), 3, 'reset restores capacity');
+$limiter->reconfigure(rate => 20, capacity => 5);
+is($limiter->get_capacity(), 5, 'capacity reconfigured');
+is($limiter->get_rate(), 20, 'rate reconfigured');
+ok($limiter->wait_for_tokens(3, 0.1), 'wait succeeds with tokens');
+ok($limiter->get_statistics()->{total_grants} >= 1, 'grant tracked');
+done_testing();
